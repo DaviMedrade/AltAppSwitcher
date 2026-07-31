@@ -435,6 +435,10 @@ void WinModeInit(HINSTANCE instance, const struct Config* cfg, IVirtualDesktopMa
         wc.cbWndExtra = sizeof(void*);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        // A NULL class cursor makes Windows paint the busy cursor over the window. That was
+        // invisible while this class was only ever used for a 0x0 message-only window, but the
+        // overlay covers the screen and sits right under the pointer.
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         RegisterClass(&wc);
     }
 }
