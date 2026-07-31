@@ -295,6 +295,10 @@ static void NextWin(void* windowDataVoidPtr)
     WINBOOL r = SetWindowPos(windowData->CurrentWinGroup.Windows[windowData->Selection], HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
     ASSERT(r != 0);
     AttachThreadInput(targetWinThread, GetCurrentThreadId(), FALSE);
+    // An always-on-top target lands above the overlay inside the same topmost band, which
+    // would put it back under the pointer. Reclaim the top so the pointer never leaves us.
+    if (GetWindowLongPtr(windowData->MainWin, GWL_EXSTYLE) & WS_EX_LAYERED)
+        SetWindowPos(windowData->MainWin, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(windowData->MainWin);
 }
 
@@ -340,6 +344,13 @@ static LRESULT MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 
     switch (uMsg) {
     case WM_CREATE: {
+        // Overlay mode: alpha 1 is effectively invisible but still hit-tested (alpha 0 can
+        // be treated as click-through). Shown before the first raise so the pointer is
+        // already over it, and without activating, since WM_CREATE runs mid-CreateWindowEx.
+        if (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) {
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         struct MainWindowArg* arg = (struct MainWindowArg*)((CREATESTRUCTA*)lParam)->lpCreateParams;
         windowData = (struct WindowData) { };
         windowData.MainWin = hwnd;
@@ -439,8 +450,23 @@ HWND WinModeCreateWindow()
         .StaticData = &StaticData,
         .ForegroundWindow = fgwin
     };
-    HWND hwnd = CreateWindowEx(WS_EX_TOPMOST, MAIN_CLASS_NAME, NULL, WS_POPUP,
-        0, 0, 0, 0, HWND_MESSAGE, NULL, StaticData.Instance, &arg);
+    // With active window tracking ("focus follows mouse") on, raising a window under a
+    // stationary pointer makes Windows hand foreground to it, which ends the hold and
+    // breaks cycling. A screen-covering, near-invisible window keeps the same window under
+    // the pointer for the whole switch, so tracking has nothing new to hand over to.
+    // Only paid for when tracking is on; otherwise the switcher stays message-only.
+    BOOL tracking = FALSE;
+    SystemParametersInfo(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0);
+    HWND hwnd = NULL;
+    if (tracking) {
+        hwnd = CreateWindowEx(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, MAIN_CLASS_NAME, NULL, WS_POPUP,
+            GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            NULL, NULL, StaticData.Instance, &arg);
+    } else {
+        hwnd = CreateWindowEx(WS_EX_TOPMOST, MAIN_CLASS_NAME, NULL, WS_POPUP,
+            0, 0, 0, 0, HWND_MESSAGE, NULL, StaticData.Instance, &arg);
+    }
     ASSERT(hwnd);
     SetForegroundWindow(hwnd);
     if (fgwinthread) // Detach
