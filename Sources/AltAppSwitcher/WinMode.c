@@ -297,8 +297,12 @@ static void NextWin(void* windowDataVoidPtr)
     AttachThreadInput(targetWinThread, GetCurrentThreadId(), FALSE);
     // An always-on-top target lands above the overlay inside the same topmost band, which
     // would put it back under the pointer. Reclaim the top so the pointer never leaves us.
+    // SWP_ASYNCWINDOWPOS is required, not cosmetic: this runs on ApplyWithTimeout's worker
+    // thread, and a synchronous SetWindowPos blocks until MainWin's thread pumps -- but that
+    // thread is the one waiting on this worker, so it deadlocks until the 500ms timeout
+    // terminates the thread on every single press, swallowing keys typed in between.
     if (GetWindowLongPtr(windowData->MainWin, GWL_EXSTYLE) & WS_EX_LAYERED)
-        SetWindowPos(windowData->MainWin, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(windowData->MainWin, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     SetForegroundWindow(windowData->MainWin);
 }
 
