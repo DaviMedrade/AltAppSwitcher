@@ -47,6 +47,10 @@ typedef struct SWinGroup {
     HWND Windows[MAX_WIN_GROUPS];
     uint32_t WindowCount;
     GpBitmap* IconBitmap;
+    // Live preview of the group's front window. DWM composites this above everything the popup
+    // paints, so it is not drawn by Draw() -- only positioned. NULL means fall back to the icon,
+    // which is what happens for minimized windows and for sources DWM refuses.
+    HTHUMBNAIL Thumb;
 } SWinGroup;
 
 typedef struct SWinArr {
@@ -77,7 +81,17 @@ typedef struct Metrics {
     uint32_t WinX;
     uint32_t WinY;
     uint32_t ColCount;
-    float Container;
+    // Tiles used to be square. They now follow the monitor's aspect, because a tile holds a
+    // window thumbnail and DWM fits a thumbnail inside its destination rect preserving aspect:
+    // a landscape tile on a portrait monitor would letterbox every preview into a sliver.
+    float ContainerX;
+    float ContainerY;
+    // Row-to-row pitch. Not derivable from ContainerY alone, since per-tile names add a band per
+    // row while the single bottom title line does not.
+    float RowPitch;
+    // Full-width line at the bottom showing only the selected window's title. Zero when per-tile
+    // names are used instead.
+    float TitleBandHeight;
     float Icon;
     float Pad;
     float AppNameHeight;
@@ -116,6 +130,15 @@ struct StaticData {
     IVirtualDesktopManager* VDM;
 };
 
+// Per-invocation arguments, as opposed to StaticData which outlives a single switch.
+// Window scope needs the app that was in front when the switcher opened, and that has to be
+// sampled before CreateWindowEx, because creating the switcher takes foreground itself.
+struct MainWindowArg {
+    struct StaticData* StaticData;
+    HWND ForegroundWindow;
+    bool WindowScope;
+};
+
 static struct StaticData StaticData = { };
 
 struct WindowData {
@@ -131,6 +154,14 @@ struct WindowData {
     struct StaticData* StaticData;
     HWND FocusWindows[MAX_WIN_GROUPS];
     unsigned int FocusWindowCount;
+    // Window scope: one tile per window of a single app, instead of one tile per app.
+    bool WindowScope;
+    HWND ScopeForegroundWin;
+    // Set when the scope is swapped mid-switch. Init() lands the selection on whichever tile
+    // holds this window instead of stepping forward one, and clears it afterwards.
+    HWND PreselectWin;
+    char ScopeModuleFileName[MAX_PATH];
+    ATOM ScopeWinClass;
 };
 
 typedef struct SFoundWin {
@@ -1297,6 +1328,33 @@ static BOOL WarmCache(HWND hwnd, LPARAM lParam)
     return true;
 }
 
+static BOOL GetProcessFileName(DWORD PID, char* outFileName)
+{
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, PID);
+    if (!process)
+        return false;
+    const DWORD written = GetModuleFileNameEx(process, NULL, outFileName, MAX_PATH);
+    CloseHandle(process);
+    return written != 0;
+}
+
+// Which app window scope is anchored to: the eligible ancestor of whatever was in front when
+// the switcher opened. Same rule WinMode uses, so both modes agree on what "this app" means.
+static bool ResolveScope(struct WindowData* windowData)
+{
+    HWND win = windowData->ScopeForegroundWin;
+    while (win && !IsEligibleWindow(win, windowData->StaticData->Config, windowData->MouseMonitor, false, windowData->StaticData->VDM))
+        win = GetParent(win);
+    if (!win)
+        return false;
+    DWORD PID = 0;
+    FindActualPID(win, &PID);
+    if (!GetProcessFileName(PID, windowData->ScopeModuleFileName))
+        return false;
+    windowData->ScopeWinClass = IsRunWindow(win) ? 0x8002 : 0; // Run
+    return true;
+}
+
 static BOOL FillWinGroups(HWND hwnd, LPARAM lParam)
 {
     struct WindowData* windowData = (struct WindowData*)lParam;
@@ -1316,9 +1374,21 @@ static BOOL FillWinGroups(HWND hwnd, LPARAM lParam)
 
     ATOM winClass = IsRunWindow(hwnd) ? 0x8002 : 0; // Run
 
+    // Window scope keeps only the anchor app's windows, then leaves each one its own group
+    // below so every window gets a tile of its own.
+    if (windowData->WindowScope) {
+        static char moduleFileName[MAX_PATH];
+        if (!GetProcessFileName(PID, moduleFileName))
+            return true;
+        if (strcmp(moduleFileName, windowData->ScopeModuleFileName) != 0)
+            return true;
+        if (winClass != windowData->ScopeWinClass)
+            return true;
+    }
+
     SWinGroupArr* winAppGroupArr = &(windowData->WinGroups);
 
-    if (windowData->StaticData->Config->AppSwitcherMode == AppSwitcherModeApp) {
+    if (!windowData->WindowScope && windowData->StaticData->Config->AppSwitcherMode == AppSwitcherModeApp) {
         for (uint32_t i = 0; i < winAppGroupArr->Size; i++) {
             SWinGroup* const group = &(winAppGroupArr->Data[i]);
             if (group->WinClass == winClass && !wcscmp(group->AUMID, AUMID)) {
@@ -1384,16 +1454,37 @@ static int Clamp(int x, int y, int z)
 
 static uint32_t PosToIdx(const Metrics* m, int x, int y, int count)
 {
-    x = Clamp(x - (int)m->Pad, 0, (int)m->Container * (int)m->ColCount);
-    int i = ((x - (int)m->Pad) / (int)m->Container) % (int)m->ColCount;
-    i += ((y - (int)m->Pad) / (int)(m->Container + m->AppNameHeight)) * (int)m->ColCount;
+    x = Clamp(x - (int)m->Pad, 0, (int)m->ContainerX * (int)m->ColCount);
+    int i = ((x - (int)m->Pad) / (int)m->ContainerX) % (int)m->ColCount;
+    i += ((y - (int)m->Pad) / (int)m->RowPitch) * (int)m->ColCount;
     return (uint32_t)min(max(0, i), (int)(count - 1));
 }
 
 static void IdxToPos(const Metrics* m, int idx, int* outX, int* outY)
 {
-    *outX = (int)m->Pad + (int)m->Container * (idx % (int)m->ColCount);
-    *outY = (int)m->Pad + (int)(m->Container + m->AppNameHeight) * (idx / (int)m->ColCount);
+    *outX = (int)m->Pad + (int)m->ContainerX * (idx % (int)m->ColCount);
+    *outY = (int)m->Pad + (int)m->RowPitch * (idx / (int)m->ColCount);
+}
+
+// Height of the strip at the bottom of a tile kept clear of the thumbnail for the app icon badge.
+static float BadgeHeight(const Metrics* m)
+{
+    return m->Icon * 0.5f;
+}
+
+// Where a tile's live preview goes. Shared by the code that positions the DWM thumbnail and the
+// code that draws around it, because DWM paints over anything drawn inside this rect: the inset
+// keeps the selection border visible, and the reserved bottom strip keeps the icon badge visible.
+static void ThumbRect(const Metrics* m, int idx, RECT* out)
+{
+    const float inset = m->PathThickness + (m->ContainerX * 0.05f);
+    int tileX = 0;
+    int tileY = 0;
+    IdxToPos(m, idx, &tileX, &tileY);
+    out->left = (LONG)((float)tileX + inset);
+    out->top = (LONG)((float)tileY + inset);
+    out->right = (LONG)((float)tileX + m->ContainerX - inset);
+    out->bottom = (LONG)((float)tileY + m->ContainerY - inset - BadgeHeight(m));
 }
 
 static void ComputeMetrics(uint32_t iconCount, Metrics* metrics, const struct Config* cfg)
@@ -1413,23 +1504,54 @@ static void ComputeMetrics(uint32_t iconCount, Metrics* metrics, const struct Co
     monitorSize[0] = info.rcMonitor.right - info.rcMonitor.left;
     monitorSize[1] = info.rcMonitor.bottom - info.rcMonitor.top;
 
-    uint32_t dimX = (cfg->IconsPerRow > 0) && ((int)iconCount > cfg->IconsPerRow) ? cfg->IconsPerRow : iconCount;
-    uint32_t dimY = ((iconCount + dimX - 1) / dimX);
-    float scale = max(cfg->Scale, 0.5f);
+    const uint32_t dimX = (cfg->IconsPerRow > 0) && ((int)iconCount > cfg->IconsPerRow) ? cfg->IconsPerRow : iconCount;
+    const uint32_t dimY = ((iconCount + dimX - 1) / dimX);
+    const float scale = max(cfg->Scale, 0.5f);
     const int centerY = monitorSize[1] / 2;
     const int centerX = monitorSize[0] / 2;
-    const int screenWidth = monitorSize[0];
-    const float containerRatio = 1.25f;
+    // A tile now has to hold a readable window preview, not just an icon. At the old 1.25 ratio a
+    // tile was ~110x91 here, which left roughly 43x36 for the thumbnail once the inset and icon
+    // badge were taken out -- smaller than the icon it replaced. The shrink pass below keeps the
+    // larger tiles from running off the monitor.
+    const float containerRatio = 2.6f;
     float iconSize = (float)GetSystemMetrics(SM_CXICON) * scale;
     const float appNameHeightRatio = max(0.25 * iconSize, 16.0f) / iconSize; // Keep room for app name
     const float padRatio = max(0.25, appNameHeightRatio);
-    const int sizeX = min(iconSize * ((int)dimX * containerRatio + 2.0f * padRatio), screenWidth * 0.9);
-    iconSize = ((float)sizeX / ((((float)dimX * containerRatio) + (2.0f * padRatio))));
+
+    // Tiles follow the monitor's aspect so a window thumbnail fills its tile: DWM fits a thumbnail
+    // inside the destination rect preserving aspect, so a landscape tile on a portrait monitor
+    // would letterboxed every preview into a sliver. Area is held equal to the old square tile
+    // (ContainerX * ContainerY == (containerRatio * iconSize)^2) so the scale setting keeps
+    // meaning what it did.
+    // Clamped, because monitor aspect only predicts window aspect within a sane range: on a
+    // 3840x1080 ultrawide it would ask for a 3.56 tile, while windows there are typically half or
+    // a third of the width. A thumbnail letterboxes inside the tile anyway, so an extreme tile
+    // aspect only wastes space.
+    const float monitorAspect = min(max((float)monitorSize[0] / (float)max(monitorSize[1], 1), 0.6f), 1.8f);
+    const float aspectX = sqrtf(monitorAspect);
+    const float aspectY = 1.0f / aspectX;
+
+    // Either one full-width line at the bottom for the selected title, or a name band under every
+    // row -- never both. The bottom line is what DisplayNameSel now renders as.
+    const bool titleBand = cfg->DisplayName == DisplayNameSel;
+    const float bandRatio = titleBand ? appNameHeightRatio : 0.0f;
+    const float rowNameRatio = titleBand ? 0.0f : appNameHeightRatio;
+    // With per-row name bands the last row's band doubles as bottom padding, as it always has.
+    const float botPadRatio = titleBand ? padRatio : (padRatio - appNameHeightRatio);
+
+    // Size in units of iconSize, then a single shrink pass so neither axis can leave the monitor.
+    // Height had no cap before: square tiles plus a width cap bounded it implicitly, and that
+    // stops being true once a tile can be taller than it is wide.
+    const float unitX = ((float)dimX * containerRatio * aspectX) + (2.0f * padRatio);
+    const float unitY = ((float)dimY * ((containerRatio * aspectY) + rowNameRatio)) + padRatio + botPadRatio + bandRatio;
+    const float shrink = min(1.0f,
+        min(((float)monitorSize[0] * 0.9f) / (iconSize * unitX),
+            ((float)monitorSize[1] * 0.9f) / (iconSize * unitY)));
+    iconSize *= shrink;
+
+    const uint32_t sizeX = (uint32_t)(iconSize * unitX);
+    const uint32_t sizeY = (uint32_t)(iconSize * unitY);
     const uint32_t halfSizeX = sizeX / 2;
-    const uint32_t sizeY = 0
-        + dimY * (uint32_t)(iconSize * (containerRatio + appNameHeightRatio)) // tile + name
-        + (uint32_t)(padRatio * iconSize) // top win padding
-        + (uint32_t)((padRatio - appNameHeightRatio) * iconSize); // bottom padding: only if bigger than app name zone
     const uint32_t halfSizeY = sizeY / 2;
     metrics->ColCount = dimX;
     metrics->WinPosX = centerX - halfSizeX + monitorOffset[0];
@@ -1437,10 +1559,13 @@ static void ComputeMetrics(uint32_t iconCount, Metrics* metrics, const struct Co
     metrics->WinX = sizeX;
     metrics->WinY = sizeY;
     metrics->Icon = iconSize;
-    metrics->Container = iconSize * containerRatio;
+    metrics->ContainerX = iconSize * containerRatio * aspectX;
+    metrics->ContainerY = iconSize * containerRatio * aspectY;
     metrics->Pad = iconSize * padRatio;
     metrics->AppNameHeight = iconSize * appNameHeightRatio;
-    metrics->DigitBoxHeight = min(max(metrics->Container * 0.15f, 16.0f), metrics->Container * 0.5f); // Min size of 16 for text
+    metrics->RowPitch = metrics->ContainerY + (iconSize * rowNameRatio);
+    metrics->TitleBandHeight = iconSize * bandRatio;
+    metrics->DigitBoxHeight = min(max(metrics->ContainerY * 0.15f, 16.0f), metrics->ContainerY * 0.5f); // Min size of 16 for text
     metrics->PathThickness = 2.0f;
     metrics->DigitBoxPad = (0.15f * metrics->DigitBoxHeight) + metrics->PathThickness;
 }
@@ -1522,10 +1647,18 @@ void AppModeDeinit()
     UnregisterClass(FOCUS_CLASS_NAME, StaticData.Instance);
 }
 
-HWND AppModeCreateWindow()
+HWND AppModeCreateWindow(bool windowScope)
 {
     AAS_MSG("AppModeCreateWindow");
     DWORD curThread = GetCurrentThreadId();
+    // Sample the foreground before anything can steal it; window scope anchors to it.
+    struct MainWindowArg arg = {
+        .StaticData = &StaticData,
+        .ForegroundWindow = GetForegroundWindow(),
+        .WindowScope = windowScope
+    };
+    if (windowScope && !arg.ForegroundWindow)
+        return NULL;
     DWORD fgwinthread = TryAttachToForeground();
     HWND hwnd = CreateWindowEx(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE, // Optional window styles (WS_EX_)
@@ -1540,7 +1673,7 @@ HWND AppModeCreateWindow()
         NULL, // Parent window
         NULL, // Menu
         StaticData.Instance, // Instance handle
-        &StaticData // Additional application data
+        &arg // Additional application data
     );
     ASSERT(hwnd);
     SetForegroundWindow(hwnd);
@@ -1560,6 +1693,10 @@ void AppModeDestroyWindow(HWND window)
 static void ClearWinGroupArr(SWinGroupArr* winGroups)
 {
     for (uint32_t i = 0; i < winGroups->Size; i++) {
+        if (winGroups->Data[i].Thumb) {
+            DwmUnregisterThumbnail(winGroups->Data[i].Thumb);
+            winGroups->Data[i].Thumb = NULL;
+        }
         winGroups->Data[i].IconBitmap = NULL;
         winGroups->Data[i].WindowCount = 0;
         winGroups->Data[i].AppName[0] = L'\0';
@@ -1710,7 +1847,7 @@ static void CloseButtonRect(float* outRect, const Metrics* m, uint32_t idx)
     int y;
     IdxToPos(m, (int)idx, &x, &y);
     RectF r = {
-        (float)x + m->Container - w - p,
+        (float)x + m->ContainerX - w - p,
         (float)y + p,
         w,
         w
@@ -1719,6 +1856,42 @@ static void CloseButtonRect(float* outRect, const Metrics* m, uint32_t idx)
     outRect[1] = r.Y;
     outRect[2] = r.X + r.Width;
     outRect[3] = r.Y + r.Height;
+}
+
+// Bind a live DWM preview to each tile. Destination rects are in the popup's client coordinates,
+// which is what IdxToPos already returns.
+//
+// The rect is inset inside the tile on purpose: DWM composites the thumbnail above everything the
+// popup paints, so an uninset thumbnail swallows the selection border drawn around the tile edge.
+// Anything left NULL here falls back to drawing the app icon, which covers minimized windows (a
+// thumbnail of one renders empty) and any source DWM declines.
+static void UpdateThumbnails(struct WindowData* windowData)
+{
+    const Metrics* m = &windowData->Metrics;
+    for (uint32_t i = 0; i < windowData->WinGroups.Size; i++) {
+        SWinGroup* group = &windowData->WinGroups.Data[i];
+        if (group->Thumb) {
+            DwmUnregisterThumbnail(group->Thumb);
+            group->Thumb = NULL;
+        }
+        if (group->WindowCount == 0 || IsIconic(group->Windows[0]))
+            continue;
+        // Windows[0] is the window a release would raise, so that is the one worth previewing.
+        if (FAILED(DwmRegisterThumbnail(windowData->MainWin, group->Windows[0], &group->Thumb))) {
+            group->Thumb = NULL;
+            continue;
+        }
+        DWM_THUMBNAIL_PROPERTIES props = { };
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+        ThumbRect(m, (int)i, &props.rcDestination);
+        props.fVisible = TRUE;
+        props.opacity = 255;
+        props.fSourceClientAreaOnly = TRUE;
+        if (FAILED(DwmUpdateThumbnailProperties(group->Thumb, &props))) {
+            DwmUnregisterThumbnail(group->Thumb);
+            group->Thumb = NULL;
+        }
+    }
 }
 
 static void Draw(struct WindowData* windowData, RECT clientRect)
@@ -1747,11 +1920,14 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
     GdipSetInterpolationMode(pGraphics, InterpolationModeHighQualityBilinear); // InterpolationModeHighQualityBicubic
     GdipSetTextRenderingHint(pGraphics, TextRenderingHintClearTypeGridFit);
 
-    const float containerSize = windowData->Metrics.Container;
+    const float containerX = windowData->Metrics.ContainerX;
+    const float containerY = windowData->Metrics.ContainerY;
     const float iconSize = windowData->Metrics.Icon;
-    const float selectSize = containerSize;
-    const float padSelect = (containerSize - selectSize) * 0.5f;
-    const float padIcon = (containerSize - iconSize) * 0.5f;
+    const float selectSizeX = containerX;
+    const float selectSizeY = containerY;
+    const float padSelect = (containerX - selectSizeX) * 0.5f;
+    const float padIconX = (containerX - iconSize) * 0.5f;
+    const float padIconY = (containerY - iconSize) * 0.5f;
     const float digitHeight = windowData->Metrics.DigitBoxHeight * 0.75f;
     const float nameHeight = windowData->Metrics.AppNameHeight * 0.6f;
     const float namePad = windowData->Metrics.AppNameHeight * 0.2f;
@@ -1778,7 +1954,7 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
             int tileX = 0;
             int tileY = 0;
             IdxToPos(&windowData->Metrics, (int)mouseSelIdx, &tileX, &tileY);
-            RectF selRect = { (float)tileX, (float)tileY, selectSize, selectSize };
+            RectF selRect = { (float)tileX, (float)tileY, selectSizeX, selectSizeY };
             DrawRoundedRect(pGraphics, NULL, pGraphRes->pBrushBgHighlight, &selRect, 10);
         }
 
@@ -1786,7 +1962,7 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
             int tileX = 0;
             int tileY = 0;
             IdxToPos(&windowData->Metrics, (int)selIdx, &tileX, &tileY);
-            RectF selRect = { (float)tileX, (float)tileY, selectSize, selectSize };
+            RectF selRect = { (float)tileX, (float)tileY, selectSizeX, selectSizeY };
             COLORREF cr = pGraphRes->TextColor;
             ARGB gdipColor = cr | 0xFF000000;
             GpPen* pPen;
@@ -1811,23 +1987,38 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
         // https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-using-a-color-matrix-to-transform-a-single-color-use
         // Also check palette to see if monochrome
         if (pWinGroup->IconBitmap) {
+            // With a live thumbnail the icon shrinks to a badge in the strip reserved at the
+            // bottom of the tile. It cannot simply be overlaid on the preview: DWM composites the
+            // thumbnail above everything drawn here. Without a thumbnail it keeps the whole tile.
+            const bool hasThumb = pWinGroup->Thumb != NULL;
+            const float badge = BadgeHeight(&windowData->Metrics);
+            const float drawSize = hasThumb ? badge * 0.85f : iconSize;
+            float drawX = x + padIconX;
+            float drawY = y + padIconY;
+            if (hasThumb) {
+                RECT tr;
+                ThumbRect(&windowData->Metrics, (int)i, &tr);
+                drawX = (float)tr.left;
+                drawY = (float)tr.bottom + ((badge - drawSize) * 0.5f);
+            }
             unsigned int bitmapWidth;
             GdipGetImageWidth(pWinGroup->IconBitmap, &bitmapWidth);
-            // If very low res, use nearest neighbor upscale
-            if (bitmapWidth < 64) {
+            // If very low res, use nearest neighbor upscale. Only worth it when the target is at
+            // least as large as the source, which a badge-sized draw is not.
+            if (bitmapWidth < 64 && drawSize >= (float)bitmapWidth) {
                 InterpolationMode backupInterpMode = InterpolationModeInvalid;
                 GdipGetInterpolationMode(pGraphics, &backupInterpMode);
                 GdipSetInterpolationMode(pGraphics, InterpolationModeNearestNeighbor); // InterpolationModeHighQualityBicubic
                 // Ensure draw size is a multiple of bitmap size so upscaled pixel size is constant.
-                unsigned int ratio = (unsigned int)(iconSize / (float)bitmapWidth);
+                unsigned int ratio = (unsigned int)(drawSize / (float)bitmapWidth);
                 unsigned int targetIconSize = ratio * bitmapWidth;
-                float extraPad = (iconSize - (float)targetIconSize) / 2.0f;
+                float extraPad = (drawSize - (float)targetIconSize) / 2.0f;
                 GdipDrawImageRectI(
-                    pGraphics, pWinGroup->IconBitmap, (INT)(x + padIcon + extraPad),
-                    (INT)(y + padIcon + extraPad), (INT)targetIconSize, (INT)targetIconSize);
+                    pGraphics, pWinGroup->IconBitmap, (INT)(drawX + extraPad),
+                    (INT)(drawY + extraPad), (INT)targetIconSize, (INT)targetIconSize);
                 GdipSetInterpolationMode(pGraphics, backupInterpMode);
             } else
-                GdipDrawImageRectI(pGraphics, pWinGroup->IconBitmap, (INT)(x + padIcon), (INT)(y + padIcon), (INT)iconSize, (INT)iconSize);
+                GdipDrawImageRectI(pGraphics, pWinGroup->IconBitmap, (INT)drawX, (INT)drawY, (INT)drawSize, (INT)drawSize);
         }
 
         // Digit
@@ -1839,8 +2030,8 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
             const float h = windowData->Metrics.DigitBoxHeight;
             const float p = windowData->Metrics.DigitBoxPad;
             RectF r = {
-                (x + padSelect + selectSize - p - w), // (x + padSelect + selectSize - p - w - (closeButton ? p + w : 0)),
-                (y + padSelect + selectSize - p - w),
+                (x + padSelect + selectSizeX - p - w), // (x + padSelect + selectSizeX - p - w - (closeButton ? p + w : 0)),
+                (y + padSelect + selectSizeY - p - w),
                 (w),
                 (h)
             };
@@ -1874,18 +2065,16 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
             // ASSERT(!GdipDrawString(pGraphics, str, digitsCount, digitsCount == 2 ? font2Digits : font1Digit, &r, pGraphRes->pFormat, pGraphRes->pBrushBg));
         }
 
-        // Name
-        const bool selected = i == (uint32_t)windowData->Selection;
-        const bool mouseSelected = i == (uint32_t)windowData->MouseSelection;
-
-        if (((selected || mouseSelected) && windowData->StaticData->Config->DisplayName == DisplayNameSel) || windowData->StaticData->Config->DisplayName == DisplayNameAll) {
+        // Name. Only the "all" setting still labels every tile; "selected" is now rendered once as
+        // a full-width line at the bottom of the popup, after this loop.
+        if (windowData->StaticData->Config->DisplayName == DisplayNameAll) {
             // https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-obtaining-font-metrics-use
             const float h = nameHeight;
             const float p = namePad;
-            const float w = containerSize - (2.0f * p);
+            const float w = containerX - (2.0f * p);
             RectF r = {
                 (float)(int)(x + p),
-                (float)(int)(y + containerSize + p),
+                (float)(int)(y + containerY + p),
                 (float)(int)(w),
                 (float)(int)(h)
             };
@@ -1903,6 +2092,39 @@ static void Draw(struct WindowData* windowData, RECT clientRect)
                 }
                 GdipDrawString(pGraphics, name, count, fontName, &r, pGraphRes->pFormat, pGraphRes->pBrushText);
             }
+        }
+    }
+
+    // Selected window's title, once, across the full width of the popup. A window title only works
+    // as a disambiguator when it has room to be read, and one tile's width is not enough -- this
+    // band is as wide as the whole grid.
+    if (windowData->StaticData->Config->DisplayName == DisplayNameSel
+        && windowData->Metrics.TitleBandHeight > 0.0f
+        && (uint32_t)windowData->Selection < windowData->WinGroups.Size) {
+        const SWinGroup* pSel = &windowData->WinGroups.Data[windowData->Selection];
+        const wchar_t* displayName = wcslen(pSel->Caption) > 0 ? pSel->Caption : pSel->AppName;
+        int count = (int)wcslen(displayName);
+        if (count != 0) {
+            const float pad = windowData->Metrics.Pad;
+            RectF r = {
+                (float)(int)(pad),
+                (float)(int)((float)clientRect.bottom - pad - windowData->Metrics.TitleBandHeight + namePad),
+                (float)(int)((float)clientRect.right - (2.0f * pad)),
+                (float)(int)(nameHeight)
+            };
+            static wchar_t bandName[MAX_PATH];
+            RectF rout;
+            int maxCount = 0;
+            GdipMeasureString(pGraphics, displayName, count, fontName, &r, pGraphRes->pFormat, &rout, &maxCount, 0);
+            wcsncpy(bandName, displayName, min(maxCount, count));
+            if (count > maxCount && maxCount >= 3) {
+                wcscpy(&bandName[maxCount - 3], L"...");
+                count = maxCount;
+            } else if (count > maxCount) {
+                count = maxCount;
+            }
+            if (count > 0)
+                GdipDrawString(pGraphics, bandName, count, fontName, &r, pGraphRes->pFormat, pGraphRes->pBrushText);
         }
     }
 
@@ -1986,6 +2208,25 @@ static void MoveSelection(struct WindowData* windowData, int x)
     UpdateWindow(windowData->MainWin);
 }
 
+// Swap between "one tile per app" and "one tile per window of the selected app" without tearing
+// the popup down, so the hold key never has to be released to refine a choice.
+//
+// The rebuild is posted rather than run inline: Init() clears the very struct this runs from, and
+// key input reaches here through a child window Init() destroys and recreates.
+static void SwitchScope(struct WindowData* windowData, bool windowScope)
+{
+    const SWinGroup* sel = &windowData->WinGroups.Data[windowData->Selection];
+    if (sel->WindowCount == 0)
+        return;
+    // Anchor and landing spot are the same window -- the one a release would raise right now.
+    // Going to windows, it is the app to scope to; coming back, it is the app to stay on.
+    HWND anchor = sel->Windows[0];
+    windowData->WindowScope = windowScope;
+    windowData->ScopeForegroundWin = anchor;
+    windowData->PreselectWin = anchor;
+    PostMessage(windowData->MainWin, MSG_REFRESH, 0, 0);
+}
+
 static int ProcessKeys(struct WindowData* windowData, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
     (void)lParam;
@@ -2001,9 +2242,29 @@ static int ProcessKeys(struct WindowData* windowData, UINT uMsg, WPARAM wParam, 
             ClearWinGroupArr(&windowData->WinGroups);
             return 0;
         }
+        // Scope swap, checked before cycling so it wins the key. While the hold key is down the
+        // app key always means "apps" and the window key always means "windows of the selected
+        // app": whichever grid is up, the other key crosses over without committing the switch.
+        // Skipped when the two are the same key, since then it could only shadow cycling.
+        //
+        // Note this also shadows "previous app key" whenever it is bound to the window key, which
+        // is the stock binding for both. Shift + the app key still cycles backwards.
+        {
+            const unsigned int appKey = USKeyToLocalKey(windowData->StaticData->Config->Key.AppSwitch);
+            const unsigned int winKey = USKeyToLocalKey(windowData->StaticData->Config->Key.WinSwitch);
+            const bool crossOver = windowData->WindowScope ? (vkCode == appKey) : (vkCode == winKey);
+            if (appKey != winKey && crossOver && windowData->WinGroups.Size > 0) {
+                SwitchScope(windowData, !windowData->WindowScope);
+                return 0;
+            }
+        }
+
         int x = 0;
         if (
             vkCode == USKeyToLocalKey(windowData->StaticData->Config->Key.AppSwitch)
+            // In window scope the cycling key is the window-mode one, since that is what is
+            // being held down to get here.
+            || (windowData->WindowScope && vkCode == USKeyToLocalKey(windowData->StaticData->Config->Key.WinSwitch))
             || vkCode == 'L'
             || vkCode == 'J'
             || vkCode == VK_RIGHT
@@ -2092,11 +2353,14 @@ static void Init(struct WindowData* windowData)
     // Save persistant data and kill child window if any.
     struct StaticData* sd = windowData->StaticData;
     HWND w = windowData->MainWin;
-    for (uint32_t i = 0; i < windowData->FocusWindowCount; i++) {
-        if (!IsRunWindow(windowData->FocusWindows[i]))
-            continue;
+    const bool windowScope = windowData->WindowScope;
+    HWND scopeForegroundWin = windowData->ScopeForegroundWin;
+    HWND preselectWin = windowData->PreselectWin;
+    // All of them, not just some: the clear below drops the handles, so anything left alive here
+    // survives unreferenced until the popup closes. That was harmless while a rebuild only
+    // happened after closing an app; scope swapping makes it routine.
+    for (uint32_t i = 0; i < windowData->FocusWindowCount; i++)
         DestroyWindow(windowData->FocusWindows[i]);
-    }
 
     if (windowData->DC)
         DeleteDC(windowData->DC);
@@ -2108,9 +2372,13 @@ static void Init(struct WindowData* windowData)
 
     windowData->StaticData = sd;
     windowData->MainWin = w;
+    windowData->WindowScope = windowScope;
+    windowData->ScopeForegroundWin = scopeForegroundWin;
+    windowData->PreselectWin = preselectWin;
     SWinGroupArr* pWinGroups = &(windowData->WinGroups);
     ASSERT(pWinGroups);
-    pWinGroups->Size = 0;
+    // Clear rather than just resetting Size, so any thumbnails from a previous fill are released.
+    ClearWinGroupArr(pWinGroups);
     // Get mouse monitor once if filtering by monitor is enabled
     if (windowData->StaticData->Config->AppFilterMode == AppFilterModeMouseMonitor) {
         POINT mousePos;
@@ -2123,16 +2391,41 @@ static void Init(struct WindowData* windowData)
     } else {
         windowData->MouseMonitor = NULL; // Explicitly set NULL when not filtering by monitor
     }
+    // Must run after MouseMonitor is set, since resolving the anchor tests eligibility.
+    if (windowData->WindowScope && !ResolveScope(windowData))
+        return;
+
     StaticData.UWPIconMap.UseIdx++;
     EnumWindows(FillWinGroups, (LPARAM)windowData);
 
-    const bool invert = GetAsyncKeyState((SHORT)windowData->StaticData->Config->Key.Invert) & 0x8000;
-    windowData->Selection = Modulo(windowData->Selection + (invert ? -1 : 1), (int)windowData->WinGroups.Size);
-    if (windowData->StaticData->Config->MouseKbCommonSel)
-        windowData->MouseSelection = windowData->Selection;
-
+    // Before the selection is computed: Modulo divides by the group count.
     if (windowData->WinGroups.Size == 0)
         return;
+
+    if (windowData->PreselectWin) {
+        // Scope swap. Stepping forward one is right when the switcher opens; it is wrong when
+        // the user is only changing what the tiles stand for, so land on the tile holding the
+        // window we came from instead.
+        // Falls back to the first tile if the window went away between the two fills.
+        windowData->Selection = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < windowData->WinGroups.Size && !found; i++) {
+            const SWinGroup* group = &windowData->WinGroups.Data[i];
+            for (uint32_t j = 0; j < group->WindowCount; j++) {
+                if (group->Windows[j] != windowData->PreselectWin)
+                    continue;
+                windowData->Selection = (int)i;
+                found = true;
+                break;
+            }
+        }
+        windowData->PreselectWin = NULL;
+    } else {
+        const bool invert = GetAsyncKeyState((SHORT)windowData->StaticData->Config->Key.Invert) & 0x8000;
+        windowData->Selection = Modulo(windowData->Selection + (invert ? -1 : 1), (int)windowData->WinGroups.Size);
+    }
+    if (windowData->StaticData->Config->MouseKbCommonSel)
+        windowData->MouseSelection = windowData->Selection;
 
     ComputeMetrics(windowData->WinGroups.Size,
         &windowData->Metrics,
@@ -2152,6 +2445,9 @@ static void Init(struct WindowData* windowData)
     // Values are from cpp enums DWMWINDOWATTRIBUTE and DWM_WINDOW_CORNER_PREFERENCE
     const uint32_t rounded = 2;
     DwmSetWindowAttribute(windowData->MainWin, 33, &rounded, sizeof(rounded));
+
+    // After the popup has its final size, since thumbnail rects are in its client coordinates.
+    UpdateThumbnails(windowData);
 
     {
         RECT clientRect;
@@ -2183,15 +2479,20 @@ static void Init(struct WindowData* windowData)
     SetCapture(windowData->MainWin);
 
     for (uint32_t i = 0; i < windowData->WinGroups.Size; i++) {
-        const int iconContainerSize = (int)windowData->Metrics.Container;
-        const int pad = (int)windowData->Metrics.Pad;
-        int x = pad + (int)(i * iconContainerSize);
+        // Laid out with IdxToPos so these track the real grid. They used to be strung along a
+        // single row, which was invisible either way but stopped matching once tiles could wrap.
+        int x = 0;
+        int y = 0;
+        IdxToPos(&windowData->Metrics, (int)i, &x, &y);
         windowData->FocusWindows[i] = CreateWindowEx(0, FOCUS_CLASS_NAME, NULL,
             WS_CHILD /* | WS_VISIBLE */,
-            x, pad, iconContainerSize, iconContainerSize,
+            x, y, (int)windowData->Metrics.ContainerX, (int)windowData->Metrics.ContainerY,
             windowData->MainWin, NULL, windowData->StaticData->Instance, windowData);
         windowData->FocusWindowCount++;
     }
+    // The previous focus window was just destroyed, so nothing holds focus at this point.
+    // MoveSelection does the same after every move.
+    SetFocus(windowData->FocusWindows[windowData->Selection]);
 }
 
 void CloseAppGroup(const SWinGroup* winGroup, HWND hwnd)
@@ -2253,8 +2554,11 @@ static LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
     }
     case WM_CREATE: {
         firstMouseMove = true;
+        const struct MainWindowArg* arg = (const struct MainWindowArg*)((CREATESTRUCTA*)lParam)->lpCreateParams;
         windowData = (struct WindowData) { };
-        windowData.StaticData = (struct StaticData*)((CREATESTRUCTA*)lParam)->lpCreateParams;
+        windowData.StaticData = arg->StaticData;
+        windowData.WindowScope = arg->WindowScope;
+        windowData.ScopeForegroundWin = arg->ForegroundWindow;
         windowData.MainWin = hwnd;
         Init(&windowData);
         return 0;

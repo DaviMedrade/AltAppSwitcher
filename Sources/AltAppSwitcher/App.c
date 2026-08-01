@@ -317,7 +317,7 @@ int StartAltAppSwitcher(HINSTANCE instance)
                 AppModeDestroyWindow(appData.app_mode_window);
                 appData.app_mode_window = NULL;
             }
-            appData.app_mode_window = AppModeCreateWindow();
+            appData.app_mode_window = AppModeCreateWindow(false);
             break;
         }
         case MSG_INIT_WIN: {
@@ -332,7 +332,9 @@ int StartAltAppSwitcher(HINSTANCE instance)
                 AppModeDestroyWindow(appData.app_mode_window);
                 appData.app_mode_window = NULL;
             }
-            appData.win_mode_window = WinModeCreateWindow();
+            // Window mode now drives the same visual switcher as app mode, scoped to the
+            // current app's windows. Tracked as app_mode_window so teardown stays uniform.
+            appData.app_mode_window = AppModeCreateWindow(true);
             break;
         }
         case MSG_DEINIT: {
